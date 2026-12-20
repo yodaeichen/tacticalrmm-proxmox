@@ -1,10 +1,10 @@
 #!/usr/bin/env bash
 # =============================================================================
 #  Proxmox LXC Installer fuer Tactical RMM  (Community Script)
-#  https://github.com/DEIN-GITHUB-USER/tacticalrmm-proxmox
+#  https://github.com/yodaeichen/tacticalrmm-proxmox
 #
 #  Aufruf auf dem Proxmox-Host als root:
-#    wget -qO /tmp/trmm-install.sh https://raw.githubusercontent.com/DEIN-GITHUB-USER/tacticalrmm-proxmox/main/tacticalrmm.sh && bash /tmp/trmm-install.sh
+#    wget -qO /tmp/trmm-install.sh https://raw.githubusercontent.com/yodaeichen/tacticalrmm-proxmox/main/tacticalrmm.sh && bash /tmp/trmm-install.sh
 #
 #  DISCLAIMER: Dieses Script ist ein unabhaengiges Community-Projekt und steht
 #  in keiner Verbindung zu AmidaWare LLC. "Tactical RMM" ist eine eingetragene
@@ -35,7 +35,7 @@ CROSS="${RD}FEHLER${CL}"
 INFO="${BL}i${CL}"
 WARN="${YW}!${CL}"
 
-# --- GitHub-Basis-URL (DEIN-GITHUB-USER ersetzen!) ----------------------------
+# --- GitHub-Basis-URL ---------------------------------------------------------
 GITHUB_RAW="https://raw.githubusercontent.com/yodaeichen/tacticalrmm-proxmox/main"
 
 # --- Globale Variablen --------------------------------------------------------
@@ -83,7 +83,7 @@ prompt() {
 }
 
 header_info() {
-  clear
+  clear 2>/dev/null || true
   echo ""
   echo -e "${BL}${BOLD}  ########  ########  ##     ##  ##     ##${CL}"
   echo -e "${BL}${BOLD}     ##     ##     ## ###   ###  ###   ###${CL}"
@@ -162,13 +162,8 @@ _get_all_storages() {
 }
 
 _get_storages_with_content() {
-  local content_type="$1"
-  local stor
-  while IFS= read -r stor; do
-    if pvesm status --storage "$stor" 2>/dev/null | grep -q "$content_type"; then
-      echo "$stor"
-    fi
-  done < <(_get_all_storages)
+  # Den Inhaltstyp zeigt "pvesm status" nicht an, er laesst sich nur als Filter angeben
+  pvesm status --content "$1" --enabled 1 2>/dev/null | awk 'NR>1 {print $1}' || true
 }
 
 _pick_storage() {
@@ -200,7 +195,7 @@ _pick_storage() {
       local stype
       stype=$(pvesm status --storage "$s" 2>/dev/null | awk 'NR>1 {print $2}' || echo "")
       echo -e "  ${BOLD}${i})${CL} ${s} ${DIM}(${stype})${CL}"
-      ((i++))
+      i=$((i + 1))
     done
     echo ""
     echo -ne " Auswahl [1-${#STORAGES[@]}]: "
@@ -338,11 +333,12 @@ chown tactical:tactical /home/tactical/install.sh 2>/dev/null || true
 chmod +x /home/tactical/install.sh 2>/dev/null || true
 
 # Hilfstools
-curl -fsSL ${GITHUB_RAW}/scripts/trmm-update.sh -o /usr/local/bin/trmm-update || true
-curl -fsSL ${GITHUB_RAW}/scripts/trmm-backup.sh -o /usr/local/bin/trmm-backup || true
-chmod +x /usr/local/bin/trmm-update /usr/local/bin/trmm-backup 2>/dev/null || true
+curl -fsSL ${GITHUB_RAW}/scripts/trmm-update.sh -o /usr/local/bin/trmm-update
+curl -fsSL ${GITHUB_RAW}/scripts/trmm-backup.sh -o /usr/local/bin/trmm-backup
+chmod 755 /usr/local/bin/trmm-update /usr/local/bin/trmm-backup
 mkdir -p /opt/trmm-backups
-echo '0 2 * * * tactical /usr/local/bin/trmm-backup --auto >> /var/log/trmm-backup.log 2>&1' >> /etc/crontab
+# Als root: Der Benutzer tactical darf nicht nach /var/log schreiben, der Aufruf kaeme nie zustande
+echo '0 2 * * * root /usr/local/bin/trmm-backup --auto >> /var/log/trmm-backup.log 2>&1' >> /etc/crontab
 
 # MOTD
 cat > /etc/motd << 'MOTDEOF'
@@ -451,7 +447,9 @@ _do_create() {
   fetch_template
   write_setup_script
 
-  ROOT_PASS=$(tr -dc 'A-Za-z0-9@#%^' </dev/urandom | head -c 20)
+  # Erst eine feste Menge lesen: "tr </dev/urandom | head" endet wegen pipefail mit Fehler 141
+  ROOT_PASS=$(head -c 400 /dev/urandom | base64 | tr -dc 'A-Za-z0-9')
+  ROOT_PASS="${ROOT_PASS:0:24}"
 
   local net0_arg="name=eth0,bridge=${BRIDGE}"
   [[ -n "$VLAN" ]] && net0_arg="${net0_arg},tag=${VLAN}"
@@ -484,7 +482,7 @@ _do_create() {
   local retries=0
   until pct exec "$CTID" -- true </dev/null 2>/dev/null; do
     sleep 2
-    ((retries++))
+    retries=$((retries + 1))
     [[ $retries -gt 15 ]] && msg_error "Container antwortet nicht!"
   done
   msg_ok "Container gestartet"
@@ -495,7 +493,7 @@ _do_create() {
 
   msg_info "Fuehre Setup aus (Pakete, User, TRMM-Script, ...)"
   pct exec "$CTID" -- bash /root/setup.sh </dev/null \
-    || msg_error "Setup fehlgeschlagen - Logs: pct exec ${CTID} -- cat /var/log/setup.log"
+    || msg_error "Setup fehlgeschlagen, siehe Meldungen oben."
   msg_ok "Setup abgeschlossen"
 
   msg_info "Bereinige temporaere Dateien im Container"
@@ -521,12 +519,12 @@ _do_create() {
   printf "  %-20s ${BOLD}%s${CL}\n" "CT-ID:"       "$CTID"
   printf "  %-20s ${BOLD}%s${CL}\n" "OS:"          "Debian ${DEBIAN_VERSION} (${DEBIAN_CODENAME})"
   printf "  %-20s ${BOLD}%s${CL}\n" "IP-Adresse:"  "${CT_IP:-siehe Proxmox GUI}"
-  printf "  %-20s ${BOLD}%s${CL}\n" "SSH-User:"    "tactical"
+  printf "  %-20s ${BOLD}%s${CL}\n" "Benutzer:"    "tactical (ohne Passwort, SSH erst nach: passwd tactical)"
   printf "  %-20s ${BOLD}${RD}%s${CL}  ${YW}<-- JETZT NOTIEREN!${CL}\n" "Root-Passwort:" "$ROOT_PASS"
   echo ""
   echo -e " ${YW}Naechste Schritte:${CL}"
   echo -e "  1. DNS A-Records: ${BL}rmm / api / mesh${CL} -> ${CT_IP:-CT-IP}"
-  echo -e "  2. SSH:           ${BL}ssh tactical@${CT_IP:-<CT-IP>}${CL}"
+  echo -e "  2. Anmelden:      ${BL}pct enter ${CTID}${CL}, dann ${BL}su - tactical${CL}"
   echo -e "  3. Installation:  ${BL}./install.sh${CL}"
   echo ""
   echo -e " ${DIM}Installierte Hilfstools:${CL}"
@@ -541,7 +539,16 @@ _do_create() {
 write_update_script() {
   cat > "${TEMP_DIR}/run-update.sh" << UPDATEEOF
 #!/bin/bash
-curl -fsSL ${GITHUB_RAW}/scripts/trmm-update.sh | bash
+set -e
+# Hilfstools erneuern und den alten Cron-Eintrag (Benutzer tactical, lief nie) berichtigen
+for t in trmm-update trmm-backup; do
+  curl -fsSL ${GITHUB_RAW}/scripts/\$t.sh -o /usr/local/bin/\$t.neu
+  bash -n /usr/local/bin/\$t.neu
+  chmod 755 /usr/local/bin/\$t.neu
+  mv /usr/local/bin/\$t.neu /usr/local/bin/\$t
+done
+sed -i 's# tactical /usr/local/bin/trmm-backup# root /usr/local/bin/trmm-backup#' /etc/crontab
+/usr/local/bin/trmm-update --yes
 UPDATEEOF
   chmod +x "${TEMP_DIR}/run-update.sh"
 }
@@ -637,10 +644,9 @@ mode_backup() {
   if [[ "$ct_status" == "running" ]]; then
     msg_info "Starte App-Backup im Container"
     pct exec "$TARGET_CTID" -- bash -c \
-      "command -v trmm-backup && trmm-backup --auto || true" \
-      </dev/null 2>/dev/null \
+      "/usr/local/bin/trmm-backup --auto" </dev/null \
       && msg_ok "App-Backup abgeschlossen" \
-      || msg_warn "App-Backup fehlgeschlagen."
+      || msg_error "App-Backup fehlgeschlagen, siehe Meldungen oben."
   else
     msg_warn "Container laeuft nicht - App-Backup uebersprungen."
   fi

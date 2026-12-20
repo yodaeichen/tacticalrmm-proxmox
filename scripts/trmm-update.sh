@@ -7,14 +7,22 @@
 #  in keiner Verbindung zu AmidaWare LLC. Es ruft das offizielle Update-Script
 #  von amidaware/tacticalrmm auf GitHub auf, ohne es zu verändern.
 #
-#  Aufruf in der TRMM-VM:
-#    sudo trmm-update
+#  Aufruf im TRMM-Container:
+#    sudo trmm-update         – mit Rückfrage
+#    sudo trmm-update --yes   – ohne Rückfrage
 #
 #  Oder direkt vom Proxmox-Host via SSH:
-#    bash -c "$(curl -fsSL https://raw.githubusercontent.com/DEIN-GITHUB-USER/tacticalrmm-proxmox/main/scripts/trmm-update.sh)"
+#    bash -c "$(curl -fsSL https://raw.githubusercontent.com/yodaeichen/tacticalrmm-proxmox/main/scripts/trmm-update.sh)"
 # =============================================================================
 
 set -euo pipefail
+umask 077
+
+JA=false
+[[ "${1:-}" == "--yes" ]] && JA=true
+LOCAL_SETTINGS="/rmm/api/tacticalrmm/tacticalrmm/local_settings.py"
+SETTINGS="/rmm/api/tacticalrmm/tacticalrmm/settings.py"
+BACKUP_DIR="/opt/trmm-backups/pre-update-$(date +%Y%m%d_%H%M%S)"
 
 # ─── Farben ───────────────────────────────────────────────────────────────────
 YW="\033[33m"; BL="\033[36m"; RD="\033[01;31m"
@@ -34,7 +42,7 @@ if [[ "$(id -u)" -ne 0 ]]; then
 fi
 
 # ─── Header ───────────────────────────────────────────────────────────────────
-clear
+clear 2>/dev/null || true
 echo ""
 echo -e " ${BOLD}${BL}━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━${CL}"
 echo -e " ${BOLD}   Tactical RMM – Update  ${DIM}(Community Script)${CL}"
@@ -44,7 +52,7 @@ echo ""
 
 # ─── TRMM-Installation prüfen ─────────────────────────────────────────────────
 check_trmm_installed() {
-  if [[ ! -f /rmm/api/tacticalrmm/settings.py ]] && [[ ! -d /rmm ]]; then
+  if [[ ! -d /rmm ]]; then
     msg_error "Tactical RMM ist nicht installiert! (/rmm nicht gefunden)"
   fi
   if ! id tactical &>/dev/null; then
@@ -73,40 +81,31 @@ stop_services() {
 # ─── Backup vor Update ────────────────────────────────────────────────────────
 pre_update_backup() {
   msg_info "Erstelle Pre-Update-Backup"
-  local backup_dir="/opt/trmm-backups/pre-update-$(date +%Y%m%d_%H%M%S)"
-  mkdir -p "$backup_dir"
-
-  # Datenbank-Backup
-  if command -v pg_dump &>/dev/null && sudo -u postgres pg_dump tacticalrmm > "${backup_dir}/db.sql" 2>/dev/null; then
-    gzip "${backup_dir}/db.sql"
-    msg_ok "Datenbank gesichert: ${backup_dir}/db.sql.gz"
-  else
-    msg_warn "Datenbank-Backup fehlgeschlagen – Update wird trotzdem fortgesetzt."
-  fi
-
-  # Konfigurationsdateien
-  local conf_backup="${backup_dir}/config"
+  local db conf_backup="${BACKUP_DIR}/config"
   mkdir -p "$conf_backup"
-  [[ -f /rmm/api/tacticalrmm/local_settings.py ]] && \
-    cp /rmm/api/tacticalrmm/local_settings.py "$conf_backup/" 2>/dev/null || true
-  [[ -f /etc/nginx/sites-available/rmm.conf ]] && \
-    cp /etc/nginx/sites-available/rmm.conf "$conf_backup/" 2>/dev/null || true
-  [[ -f /etc/nginx/sites-available/meshcentral.conf ]] && \
-    cp /etc/nginx/sites-available/meshcentral.conf "$conf_backup/" 2>/dev/null || true
+  chmod 700 /opt/trmm-backups
 
-  msg_ok "Pre-Update-Backup: ${backup_dir}"
-  echo "$backup_dir"
+  for db in tacticalrmm meshcentral; do
+    # MeshCentral liegt nur bei neueren Installationen in PostgreSQL
+    if [[ "$db" == meshcentral ]] && ! grep -qs postgres /meshcentral/meshcentral-data/config.json; then continue; fi
+    if ! (cd / && sudo -u postgres pg_dump "$db") | gzip > "${BACKUP_DIR}/${db}.sql.gz"; then
+      msg_error "Datenbank ${db} konnte nicht gesichert werden. Das Update wurde nicht gestartet."
+    fi
+  done
+  cp -a "$LOCAL_SETTINGS" "$conf_backup/" || msg_error "local_settings.py konnte nicht gesichert werden. Das Update wurde nicht gestartet."
+  cp -a /etc/nginx/sites-available/{rmm,frontend,meshcentral}.conf "$conf_backup/" 2>/dev/null || true
+  msg_ok "Pre-Update-Backup: ${BACKUP_DIR}"
 }
 
 # ─── Offizielles TRMM-Update ──────────────────────────────────────────────────
 run_official_update() {
   msg_info "Lade offizielles Update-Script"
-  local update_script="/tmp/trmm_update_$$.sh"
+  local update_script; update_script=$(mktemp /tmp/trmm_update.XXXXXX)
   if ! curl -fsSL https://raw.githubusercontent.com/amidaware/tacticalrmm/master/update.sh \
     -o "$update_script" 2>/dev/null; then
     msg_error "Konnte Update-Script nicht herunterladen!"
   fi
-  chmod +x "$update_script"
+  chown tactical "$update_script"
   msg_ok "Update-Script geladen"
 
   echo ""
@@ -116,11 +115,11 @@ run_official_update() {
   echo ""
 
   # Als tactical-User ausführen (wie von TRMM vorgeschrieben)
-  if sudo -u tactical bash "$update_script"; then
-    rm -f "$update_script"
+  if (cd /home/tactical 2>/dev/null || cd /; sudo -H -u tactical bash "$update_script"); then
+    rm -f "/tmp/$(basename "${update_script:?}")"
     return 0
   else
-    rm -f "$update_script"
+    rm -f "/tmp/$(basename "${update_script:?}")"
     return 1
   fi
 }
@@ -162,8 +161,8 @@ check_services_status() {
 
   # TRMM-Version ermitteln
   local version=""
-  if [[ -f /rmm/api/tacticalrmm/settings.py ]]; then
-    version=$(grep -oP "(?<=TRMM_VERSION = \")[^\"]*" /rmm/api/tacticalrmm/settings.py 2>/dev/null || echo "unbekannt")
+  if [[ -f $SETTINGS ]]; then
+    version=$(grep -oP "(?<=TRMM_VERSION = \")[^\"]*" $SETTINGS 2>/dev/null || echo "unbekannt")
   fi
   echo ""
   [[ -n "$version" ]] && echo -e "  ${INFO} Installierte Version: ${BOLD}${version}${CL}"
@@ -179,18 +178,20 @@ echo -e "   1. Erstellt ein Pre-Update-Backup"
 echo -e "   2. Führt das offizielle TRMM-Update aus"
 echo -e "   3. Zeigt den Service-Status danach"
 echo ""
-read -rp " Update jetzt starten? [J/n]: " confirm
-[[ "${confirm,,}" == "n" ]] && { echo " Abgebrochen."; exit 0; }
+if [[ "$JA" == false ]]; then
+  read -rp " Update jetzt starten? [J/n]: " confirm
+  [[ "${confirm,,}" == "n" ]] && { echo " Abgebrochen."; exit 0; }
+fi
 echo ""
 
-backup_dir=$(pre_update_backup)
+pre_update_backup
 
 if run_official_update; then
   msg_ok "Update erfolgreich abgeschlossen!"
   start_services
   check_services_status
-  echo -e " ${DIM}Pre-Update-Backup verfügbar unter: ${backup_dir}${CL}"
+  echo -e " ${DIM}Pre-Update-Backup verfügbar unter: ${BACKUP_DIR}${CL}"
   echo ""
 else
-  msg_error "Update fehlgeschlagen! Backup verfügbar: ${backup_dir}"
+  msg_error "Update fehlgeschlagen! Backup verfügbar: ${BACKUP_DIR}"
 fi

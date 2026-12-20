@@ -1,0 +1,14 @@
+name: Prüfung
+on:
+  push:
+    branches: [main]
+  pull_request:
+permissions:
+  contents: read
+jobs:
+  skripte:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - run: for f in tacticalrmm.sh scripts/*.sh; do bash -n "$f"; done
+      - run: shellcheck -S error tacticalrmm.sh scripts/*.sh
